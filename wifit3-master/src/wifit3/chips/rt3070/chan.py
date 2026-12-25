@@ -1,0 +1,380 @@
+"""Channel tuning + TX-power for the RT3070 / RT3071 (RF3020, RF2020, RF3021, RF3022; 2.4 GHz).
+
+Ported from ``rt2800lib.c``: ``rt2800_config_channel`` dispatch (4161) →
+``rt2800_config_channel_rf3xxx`` (2547) for RF3020; ``rt2800_config_txpower`` (5521)
+→ ``rt2800_config_txpower_rt28xx`` (5338) + the EEPROM TX-power decode
+(``rt2800_txpower_to_dev`` 4112, ``rt2800_compensate_txpower`` 4748); plus the per-tune
+helpers ``rt2800_config_lna_gain`` (2401), ``rt2800_update_survey`` (1255),
+``rt2800_config_ant`` (2322).
+
+``set_channel`` is the whole ``rt2x00mac_config(CHANGE_CHANNEL)`` wrapper: it stops the
+RX queue, runs ``rt2800_config`` (lna-gain → survey → channel → txpower), then the
+antenna reconfigure (``rt2x00lib_config_antenna``: config_ant + reset_tuner), whose
+``start_queue`` re-enables RX; rt2x00mac_config's own start_queue then finds QUEUE_STARTED
+set [SRC rt2x00mac.c:307-352, rt2x00config.c:104-163, rt2x00queue.c:949-957].
+
+Scope: RF3020 (and its RF2020/3021/3022/3320 2.4 GHz siblings) take ``config_channel_rf3xxx``;
+the other RF families and the RT3352/3593/3883/5592/6352 BBP arms are different silicon
+this driver does not claim, so — like ``mac.init_registers`` — only the reachable RF30xx
+2.4 GHz path is transcribed. Every RF in ``rt2800_init_eeprom``'s list runs the
+``config_channel_rf3xxx`` arm; any other RF fails the probe with -ENODEV
+[SRC rt2800lib.c:11203-11233]. Only that arm of the RF dispatch is ported [SRC 4185-4227].
+"""
+from __future__ import annotations
+
+import time
+
+from . import constants as C
+from . import mac
+from .constants import ChipInfo, get_field, set_field
+from .eeprom import EepromValues
+from .link_tuner import reset_tuner
+from .state import DrvData
+from .transport import RT3070Transport
+
+
+def _clamp(value: int, lo: int, hi: int) -> int:
+    return max(lo, min(value, hi))
+
+
+# ---------------------------------------------------------------------------
+# TX-power EEPROM decode
+# ---------------------------------------------------------------------------
+
+def txpower_to_dev(channel: int, txpower: int) -> int:
+    """Clamp a per-channel EEPROM TX-power byte to the chip's range [SRC
+    rt2800lib.c:4112-4129 rt2800_txpower_to_dev]. The RT3593/RT3883 ALC field is
+    different silicon (out of scope)."""
+    if channel <= 14:
+        return _clamp(txpower, C.MIN_G_TXPOWER, C.MAX_G_TXPOWER)
+    # Unreachable: SUPPORTED_CHANNELS is 1-14.
+    return _clamp(txpower, C.MIN_A_TXPOWER, C.MAX_A_TXPOWER)
+
+
+def _get_txpower_bw_comp(ev: EepromValues) -> int:
+    """HT40 TX-power compensation [SRC rt2800lib.c:4683-4725]. We only ever tune
+    20 MHz channels, so CONFIG_CHANNEL_HT40 is never set ⇒ always 0. The HT40 arm
+    is #TODO untestable (no 40 MHz path in this driver)."""
+    return 0
+
+
+def _get_gain_calibration_delta(t: RT3070Transport, ev: EepromValues) -> int:
+    """TSSI-based temperature compensation, 2.4 GHz [SRC rt2800lib.c:4566-4681].
+
+    Gated on EEPROM EXTERNAL_TX_ALC; bails to 0 when the TSSI reference / AGC step
+    are unprogrammed (0xff). #TODO untestable: needs a card with EXTERNAL_TX_ALC and TSSI bounds."""
+    if not ev.external_tx_alc:
+        return 0
+    tssi_bounds = [
+        get_field(ev.word(C.EEPROM_TSSI_BOUND_BG1), C.EEPROM_TSSI_BOUND_BG1_MINUS4),
+        get_field(ev.word(C.EEPROM_TSSI_BOUND_BG1), C.EEPROM_TSSI_BOUND_BG1_MINUS3),
+        get_field(ev.word(C.EEPROM_TSSI_BOUND_BG2), C.EEPROM_TSSI_BOUND_BG2_MINUS2),
+        get_field(ev.word(C.EEPROM_TSSI_BOUND_BG2), C.EEPROM_TSSI_BOUND_BG2_MINUS1),
+        get_field(ev.word(C.EEPROM_TSSI_BOUND_BG3), C.EEPROM_TSSI_BOUND_BG3_REF),
+        get_field(ev.word(C.EEPROM_TSSI_BOUND_BG3), C.EEPROM_TSSI_BOUND_BG3_PLUS1),
+        get_field(ev.word(C.EEPROM_TSSI_BOUND_BG4), C.EEPROM_TSSI_BOUND_BG4_PLUS2),
+        get_field(ev.word(C.EEPROM_TSSI_BOUND_BG4), C.EEPROM_TSSI_BOUND_BG4_PLUS3),
+        get_field(ev.word(C.EEPROM_TSSI_BOUND_BG5), C.EEPROM_TSSI_BOUND_BG5_PLUS4),
+    ]
+    step = get_field(ev.word(C.EEPROM_TSSI_BOUND_BG5), C.EEPROM_TSSI_BOUND_BG5_AGC_STEP)
+    if tssi_bounds[4] == 0xFF or step == 0xFF:
+        return 0
+    # #TODO untestable: TSSI-programmed cards only — reads BBP49 + steps tx power.
+    current_tssi = t.bbp_read(49)
+    i = next((k for k in range(4) if current_tssi > tssi_bounds[k]), 4)
+    if i == 4:
+        i = next((k for k in range(8, 4, -1) if current_tssi < tssi_bounds[k]), 4)
+    return (i - 4) * step
+
+
+def _compensate_txpower(txpower: int, delta: int) -> int:
+    """rt2800_compensate_txpower (rt2800lib.c:4748-4797), RT3070/RT3071. No regulatory domain (wont-fix.md):
+    reg_limit is 0 with or without CAPABILITY_POWER_LIMIT, so the 0xc cap is the only limit."""
+    reg_limit = 0
+    txpower = max(0, txpower + delta - reg_limit) & 0xFF
+    return min(txpower, 0xC)
+
+
+# ---------------------------------------------------------------------------
+# Per-tune helpers
+# ---------------------------------------------------------------------------
+
+def config_lna_gain(ev: EepromValues) -> int:
+    """rt2800_config_lna_gain (rt2800lib.c:2401-2438), the rf.channel <= 14 arm: EEPROM_LNA BG.
+    The 5 GHz arms (2410-2434) are not ported: SUPPORTED_CHANNELS is 1-14."""
+    return ev.lna_gain_bg
+
+
+def update_survey(t: RT3070Transport) -> None:
+    """Snapshot channel idle/busy counters before a switch [SRC rt2800lib.c:1255-1264
+    rt2800_update_survey]. Cleared-on-read, so issuing the reads is the point."""
+    t.register_read(C.CH_IDLE_STA)
+    t.register_read(C.CH_BUSY_STA)
+    t.register_read(C.CH_BUSY_STA_SEC)
+
+
+def config_ant(t: RT3070Transport, chip: ChipInfo, ev: EepromValues) -> None:
+    """RX/TX antenna select via BBP1/BBP3 [SRC rt2800lib.c:2322-2398 rt2800_config_ant].
+    The switches have no default: a chain count outside 1..3 leaves the field unchanged."""
+    r1 = t.bbp_read(1)
+    r3 = t.bbp_read(3)
+
+    if ev.tx_chain_num == 1:
+        r1 = set_field(r1, C.BBP1_TX_ANTENNA, 0)
+    elif ev.tx_chain_num == 2:
+        r1 = set_field(r1, C.BBP1_TX_ANTENNA, 2)
+    elif ev.tx_chain_num == 3:
+        r1 = set_field(r1, C.BBP1_TX_ANTENNA, 2)
+
+    if ev.rx_chain_num == 1:
+        if chip.is_rt(C.RT3070) and ev.ant_diversity:
+            # default_ant.rx from ANT_DIVERSITY: 1/2 → ANTENNA_A, 3 → ANTENNA_B
+            # [SRC rt2800lib.c:11251-11264].
+            _set_ant_diversity(t, rx_ant_a=ev.ant_diversity != 3)
+        r3 = set_field(r3, C.BBP3_RX_ANTENNA, 0)
+    elif ev.rx_chain_num == 2:
+        r3 = set_field(r3, C.BBP3_RX_ANTENNA, 1)
+    elif ev.rx_chain_num == 3:
+        r3 = set_field(r3, C.BBP3_RX_ANTENNA, 2)
+
+    t.bbp_write(3, r3)
+    t.bbp_write(1, r1)
+
+
+def _set_ant_diversity(t: RT3070Transport, rx_ant_a: bool) -> None:
+    """SW antenna diversity for a 1-chain RT3070 with EEPROM ANT_DIVERSITY set
+    [SRC rt2800lib.c:2300-2320 rt2800_set_ant_diversity], USB path. ``rx_ant_a`` is
+    default_ant.rx == ANTENNA_A; it drives the MCU eesk pin (A→1) and the GPIO3 output
+    bit (A→0)."""
+    eesk_pin = 1 if rx_ant_a else 0
+    gpio_bit3 = 0 if rx_ant_a else 1
+    t.mcu_request(C.MCU_ANT_SELECT, 0xFF, eesk_pin, 0)
+    reg = t.register_read(C.GPIO_CTRL)
+    reg = set_field(reg, C.GPIO_CTRL_DIR3, 0)
+    reg = set_field(reg, C.GPIO_CTRL_VAL3, gpio_bit3)
+    t.register_write(C.GPIO_CTRL, reg)
+
+
+# ---------------------------------------------------------------------------
+# Channel tune
+# ---------------------------------------------------------------------------
+
+def config_channel_rf3xxx(t: RT3070Transport, ev: EepromValues, drv: DrvData,
+                          rf: tuple[int, int, int],
+                          default_power1: int, default_power2: int) -> None:
+    """RF3020/3021/3022 channel program [SRC rt2800lib.c:2547-2623
+    rt2800_config_channel_rf3xxx]. ``rf`` is (rf1, rf2, rf3); calib_tx/rx come from
+    the init RX-filter calibration (``calibration_bw20`` for our 20 MHz tunes)."""
+    t.rfcsr_write(2, rf[0])
+
+    rfcsr = t.rfcsr_read(3)
+    rfcsr = set_field(rfcsr, C.RFCSR3_K, rf[2])
+    t.rfcsr_write(3, rfcsr)
+
+    rfcsr = t.rfcsr_read(6)
+    rfcsr = set_field(rfcsr, C.RFCSR6_R1, rf[1])
+    t.rfcsr_write(6, rfcsr)
+
+    rfcsr = t.rfcsr_read(12)
+    rfcsr = set_field(rfcsr, C.RFCSR12_TX_POWER, default_power1)
+    t.rfcsr_write(12, rfcsr)
+
+    rfcsr = t.rfcsr_read(13)
+    rfcsr = set_field(rfcsr, C.RFCSR13_TX_POWER, default_power2)
+    t.rfcsr_write(13, rfcsr)
+
+    rfcsr = t.rfcsr_read(1)
+    rfcsr = set_field(rfcsr, C.RFCSR1_RX0_PD, 0)
+    rfcsr = set_field(rfcsr, C.RFCSR1_RX1_PD, int(ev.rx_chain_num <= 1))
+    rfcsr = set_field(rfcsr, C.RFCSR1_RX2_PD, int(ev.rx_chain_num <= 2))
+    rfcsr = set_field(rfcsr, C.RFCSR1_TX0_PD, 0)
+    rfcsr = set_field(rfcsr, C.RFCSR1_TX1_PD, int(ev.tx_chain_num <= 1))
+    rfcsr = set_field(rfcsr, C.RFCSR1_TX2_PD, int(ev.tx_chain_num <= 2))
+    t.rfcsr_write(1, rfcsr)
+
+    rfcsr = t.rfcsr_read(23)
+    rfcsr = set_field(rfcsr, C.RFCSR23_FREQ_OFFSET, ev.freq_offset)
+    t.rfcsr_write(23, rfcsr)
+
+    # 20 MHz only ⇒ both TX and RX use calibration_bw20 [SRC 2594-2600].
+    calib = drv.calibration_bw20
+    rfcsr = t.rfcsr_read(24)
+    rfcsr = set_field(rfcsr, C.RFCSR24_TX_CALIB, calib)
+    t.rfcsr_write(24, rfcsr)
+
+    rfcsr = t.rfcsr_read(31)
+    rfcsr = set_field(rfcsr, C.RFCSR31_RX_CALIB, calib)
+    t.rfcsr_write(31, rfcsr)
+
+    rfcsr = t.rfcsr_read(7)
+    rfcsr = set_field(rfcsr, C.RFCSR7_RF_TUNING, 1)
+    t.rfcsr_write(7, rfcsr)
+
+    rfcsr = t.rfcsr_read(30)
+    rfcsr = set_field(rfcsr, C.RFCSR30_RF_CALIBRATION, 1)
+    t.rfcsr_write(30, rfcsr)
+    time.sleep(0.001)
+    rfcsr = set_field(rfcsr, C.RFCSR30_RF_CALIBRATION, 0)
+    t.rfcsr_write(30, rfcsr)
+
+
+def config_channel(t: RT3070Transport, chip: ChipInfo, ev: EepromValues,
+                   drv: DrvData, channel: int, lna_gain: int) -> None:
+    """Program the radio + baseband for ``channel`` [SRC rt2800lib.c:4161-4564
+    rt2800_config_channel], RT3070/RT3071 / 2.4 GHz path."""
+    power1 = txpower_to_dev(channel, ev.power_byte(C.EEPROM_TXPOWER_BG1, channel - 1))
+    power2 = txpower_to_dev(channel, ev.power_byte(C.EEPROM_TXPOWER_BG2, channel - 1))
+    # default_power3 (rt2800lib.c:4174-4177) has no rf3xxx consumer.
+
+    rf = C.RF_VALS_3X_2G[channel]
+    # config_channel RF dispatch (rt2800lib.c:4185-4227): only the config_channel_rf3xxx arm is ported.
+    config_channel_rf3xxx(t, ev, drv, rf, power1, power2)
+
+    # The rfcsr30/rfcsr3 VCO-cal block [SRC 4228-4255] is for RF3070/RF3290/RF3322/RF53xx,
+    # which RT3070/RT3071 don't carry; not ported.
+
+    # BBP settings [SRC 4298-4306]: RT3070/RT3071 take the generic (non-RT3352/3593/3883/
+    # 6352) arm — gain-track BBP62/63/64 and clear BBP86.
+    t.bbp_write(62, 0x37 - lna_gain)
+    t.bbp_write(63, 0x37 - lna_gain)
+    t.bbp_write(64, 0x37 - lna_gain)
+    t.bbp_write(86, 0x00)
+
+    # channel <= 14 LNA tuning [SRC 4308-4326]; RT5390/5392/6352 are out of scope.
+    if ev.external_lna_bg:
+        t.bbp_write(82, 0x62)
+        t.bbp_write(82, 0x62)        # written twice in the kernel source
+        t.bbp_write(75, 0x46)
+    else:
+        t.bbp_write(82, 0x84)
+        t.bbp_write(75, 0x50)
+
+    reg = t.register_read(C.TX_BAND_CFG)
+    reg = set_field(reg, C.TX_BAND_CFG_HT40_MINUS, 0)
+    reg = set_field(reg, C.TX_BAND_CFG_A, int(channel > 14))
+    reg = set_field(reg, C.TX_BAND_CFG_BG, int(channel <= 14))
+    t.register_write(C.TX_BAND_CFG, reg)
+
+    # TX_PIN_CFG: PA/LNA path enables [SRC 4360-4411]. tx_pin starts at 0 (non-RT6352).
+    tx_pin = 0
+    tx_pin = _config_tx_pin_pa(tx_pin, ev.tx_chain_num, channel)
+    tx_pin = _config_tx_pin_lna(tx_pin, ev.rx_chain_num)
+    tx_pin = set_field(tx_pin, C.TX_PIN_CFG_RFTR_EN, 1)
+    tx_pin = set_field(tx_pin, C.TX_PIN_CFG_TRSW_EN, 1)
+    t.register_write(C.TX_PIN_CFG, tx_pin)
+
+    bbp = t.bbp_read(4)
+    bbp = set_field(bbp, C.BBP4_BANDWIDTH, 0)        # 2 * conf_is_ht40 = 0
+    t.bbp_write(4, bbp)
+
+    bbp = t.bbp_read(3)
+    bbp = set_field(bbp, C.BBP3_HT40_MINUS, 0)
+    t.bbp_write(3, bbp)
+    # RT2860 rev-C BBP69/70/73 tweak [SRC 4534-4544] is not this silicon.
+    time.sleep(0.001)
+
+    # Clear channel-statistic counters [SRC 4548-4553].
+    t.register_read(C.CH_IDLE_STA)
+    t.register_read(C.CH_BUSY_STA)
+    t.register_read(C.CH_BUSY_STA_SEC)
+    # RT3352/RT5350 BBP49 update-flag clear [SRC 4558-4563] is out of scope.
+
+
+def _config_tx_pin_pa(tx_pin: int, tx_chain_num: int, channel: int) -> int:
+    """TX_PIN_CFG PA-enable switch [SRC rt2800lib.c:4363-4388]: case 3 falls through to 2
+    and 1; no default, so a chain count outside 1..3 sets no PA bits."""
+    is_a = int(channel > 14)
+    is_g = int(channel <= 14)
+    if tx_chain_num == 3:
+        tx_pin = set_field(tx_pin, C.TX_PIN_CFG_PA_PE_A2_EN, is_a)
+        tx_pin = set_field(tx_pin, C.TX_PIN_CFG_PA_PE_G2_EN, is_g)
+    if tx_chain_num in (2, 3):
+        tx_pin = set_field(tx_pin, C.TX_PIN_CFG_PA_PE_A1_EN, is_a)
+        tx_pin = set_field(tx_pin, C.TX_PIN_CFG_PA_PE_G1_EN, is_g)
+    if tx_chain_num in (1, 2, 3):
+        tx_pin = set_field(tx_pin, C.TX_PIN_CFG_PA_PE_A0_EN, is_a)
+        tx_pin = set_field(tx_pin, C.TX_PIN_CFG_PA_PE_G0_EN, is_g)   # no BT-coexist
+    return tx_pin
+
+
+def _config_tx_pin_lna(tx_pin: int, rx_chain_num: int) -> int:
+    """TX_PIN_CFG LNA-enable switch [SRC rt2800lib.c:4390-4406]: case 3 falls through to 2
+    and 1; no default, so a chain count outside 1..3 sets no LNA bits."""
+    if rx_chain_num == 3:
+        tx_pin = set_field(tx_pin, C.TX_PIN_CFG_LNA_PE_A2_EN, 1)
+        tx_pin = set_field(tx_pin, C.TX_PIN_CFG_LNA_PE_G2_EN, 1)
+    if rx_chain_num in (2, 3):
+        tx_pin = set_field(tx_pin, C.TX_PIN_CFG_LNA_PE_A1_EN, 1)
+        tx_pin = set_field(tx_pin, C.TX_PIN_CFG_LNA_PE_G1_EN, 1)
+    if rx_chain_num in (1, 2, 3):
+        tx_pin = set_field(tx_pin, C.TX_PIN_CFG_LNA_PE_A0_EN, 1)
+        tx_pin = set_field(tx_pin, C.TX_PIN_CFG_LNA_PE_G0_EN, 1)
+    return tx_pin
+
+
+def config_txpower(t: RT3070Transport, chip: ChipInfo, ev: EepromValues) -> None:
+    """Program the per-rate TX power [SRC rt2800lib.c:5338-5519
+    rt2800_config_txpower_rt28xx], 2.4 GHz. RT3593/RT3883/RT6352 take other paths
+    (different silicon, out of scope)."""
+    delta = _get_txpower_bw_comp(ev)                      # 0 (20 MHz only)
+    if chip.is_rt(C.RT3070) or chip.is_rt(C.RT3071):   # rt2800lib.c:5361-5374
+        delta += _get_gain_calibration_delta(t, ev)
+    # rt2800_get_txpower_reg_delta (rt2800lib.c:5381-5382): 0, no regulatory domain (wont-fix.md).
+
+    if delta <= -12:
+        power_ctrl, delta = 2, delta + 12
+    elif delta <= -6:
+        power_ctrl, delta = 1, delta + 6
+    else:
+        power_ctrl = 0
+
+    r1 = t.bbp_read(1)
+    r1 = set_field(r1, C.BBP1_TX_POWER_CTRL, power_ctrl)
+    t.bbp_write(1, r1)
+
+    offset = C.TX_PWR_CFG_0
+    for i in range(0, C.EEPROM_TXPOWER_BYRATE_SIZE, 2):
+        if offset > C.TX_PWR_CFG_4:
+            break
+        reg = t.register_read(offset)
+        # RATE0..3 from byrate word i, RATE4..7 from word i+1.
+        lo = ev.word(C.EEPROM_TXPOWER_BYRATE + i)
+        hi = ev.word(C.EEPROM_TXPOWER_BYRATE + i + 1)
+        for k in range(4):
+            tp = get_field(lo, C._EEPROM_TXPOWER_BYRATE_RATE[k])
+            tp = _compensate_txpower(tp, delta)
+            reg = set_field(reg, C._TX_PWR_CFG_RATE[k], tp)
+        for k in range(4):
+            tp = get_field(hi, C._EEPROM_TXPOWER_BYRATE_RATE[k])
+            tp = _compensate_txpower(tp, delta)
+            reg = set_field(reg, C._TX_PWR_CFG_RATE[4 + k], tp)
+        t.register_write(offset, reg)
+        offset += 4
+
+
+# ---------------------------------------------------------------------------
+# set_channel — the full rt2x00mac_config(CHANGE_CHANNEL) wrapper
+# ---------------------------------------------------------------------------
+
+def set_channel(t: RT3070Transport, chip: ChipInfo, ev: EepromValues,
+                drv: DrvData, channel: int) -> None:
+    """Tune to ``channel`` exactly as ``rt2x00mac_config(CHANGE_CHANNEL)`` does
+    [SRC rt2x00mac.c:307-352, rt2x00config.c:193-280 + 104-163].
+
+    Sequence (one stop / one start; the antenna reconfigure's ``start_queue`` is the single
+    RX re-enable, the outer ``rt2x00mac_config`` start finding QUEUE_STARTED set):
+        stop RX → conf_mutex [lna_gain → survey → config_channel → config_txpower →
+        reset_tuner → config_ant → reset_tuner → start RX]
+    """
+    mac.stop_queue_rx(t)
+    with t.conf_mutex:
+        try:
+            t.lna_gain = config_lna_gain(ev)
+            update_survey(t)
+            config_channel(t, chip, ev, drv, channel, t.lna_gain)
+            config_txpower(t, chip, ev)
+            reset_tuner(t, t.lna_gain)            # rt2x00lib_config (CHANGE_CHANNEL) tail
+            config_ant(t, chip, ev)               # rt2x00lib_config_antenna
+            reset_tuner(t, t.lna_gain)            # config_antenna's reset_tuner(antenna=true)
+        finally:
+            mac.start_queue_rx(t)                 # config_antenna's start_queue

@@ -1,0 +1,426 @@
+"""rt5572 driver: Panda PAU09 N600 (silicon RT5592 / RF5592), 2.4 + 5 GHz, 2T2R.
+
+connect() = claim → bring_up() (RX reader starts at its enable_radio) → enable_monitor() →
+rt2x00mac_config to channel 1.
+"""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import errno
+import logging
+from typing import Callable, Optional
+
+import usb.core
+import usb.util
+
+from wifit3.chips.driver import DeviceID, Driver, FakeMacSupport, ProgressCallback
+from wifit3.chips.log_trace import TRACE
+from wifit3.errors import BringUpError, SetChannelError, is_device_gone
+
+from .constants import (
+    IEEE80211_QOS_CTL_ACK_POLICY_NOACK,
+    QID_AC_BK,
+    RT_RT5592,
+    TXWI_PHYMODE_CCK,
+    TXWI_PHYMODE_OFDM,
+)
+from wifit3.dot11.packet import Packet
+from wifit3.dot11.parser import WlanFrameParser
+
+from .chan import (
+    default_power as _default_power, reconfig_channel,
+)
+from .mac import (
+    ChipId, toggle_rx, update_survey, write_mac_address,
+)
+from .monitor import enable_monitor
+from .bring_up import bring_up
+from .rfcsr import RfFilterCal
+from .rx import (
+    RssiCal, parse_rx_urb, read_rx_burst, rssi_cal_for_channel,
+    rxwi_size_for_silicon,
+)
+from ..rx_reader import RxReaderThread
+from .transport import RT5572Transport, find_endpoints
+from .tx import (
+    ieee80211_get_qos_ctl, ieee80211_hdrlen, ieee80211_is_data_qos, ieee80211_select_queue_80211,
+    inject_frame as _tx_inject_frame, txwi_size_for_silicon,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class RT5572Driver(Driver):
+    """Driver for the Panda PAU09 N600 (silicon RT5592 / RF5592), 2.4 + 5 GHz 2T2R."""
+
+    # rf_vals_5592 has no ch144 row (rt2800lib.c:11578-11707).
+    SUPPORTED_CHANNELS = Driver.CHANNELS_2G + Driver.CHANNELS_5G + [c for c in Driver.CHANNELS_DFS if c != 144]
+    FAKE_MAC = FakeMacSupport.SPOOFABLE
+
+    @classmethod
+    def from_usb_device(cls, dev: usb.core.Device, id_entry: DeviceID) -> "RT5572Driver":
+        return cls(dev)
+
+    def __init__(self, dev: usb.core.Device):
+        super().__init__()          # base owns the ACK tally (_ack_detect_on / _our_tx_macs / _ack_counts)
+        self.dev = dev
+        self.transport = RT5572Transport(dev)
+        self._rx_callback: Optional[Callable[[Packet], None]] = None
+        self._on_lost: Optional[Callable[[Exception], None]] = None
+        self._rx_reader: Optional[RxReaderThread] = None
+        self._rx_usb_endpoint = 0
+        self._tx_usb_endpoint: list[int] = [0] * (QID_AC_BK + 1)   # queue->usb_endpoint by TX qid
+        self._conf_lock = asyncio.Lock()   # conf_mutex around rt2x00mac_config
+        self._tx_lock = asyncio.Lock()
+        self._q_index: list[int] = [0] * (QID_AC_BK + 1)   # queue->index[Q_INDEX] by TX qid
+        self._rxwi_size: int = 16          # set at connect-time from silicon_id
+        self._claimed = False
+        self._eeprom = None                 # EepromValues post-EFUSE-read
+        # RT3572-only: filter calibration values + saved BBP25/26 from
+        # init_rfcsr_3572, replayed on every channel tune.
+        self._rf_cal: Optional[RfFilterCal] = None
+
+        # Driver Protocol surface area.
+        self.mac_address: Optional[str] = None
+        self.is_warm: bool = False
+        self.current_channel: int = 1
+        self._rssi_cal = RssiCal()   # rt2x00dev->lna_gain + curr_band's offsets, set per config
+        self.chip_id: Optional[ChipId] = None
+        # MAC_DEBUG_INDEX.XTAL: rf_vals_5592_xtal40 or xtal20 (rt2800lib.c:11844-11852).
+        self._xtal_40mhz: bool = False
+        self._tx_seq: int = 0            # running 802.11 seq stamped into injected frames
+
+    def register_rx_callback(self, cb: Callable[[Packet], None]) -> None:
+        self._rx_callback = cb
+
+    def register_disconnect_callback(self, cb: Callable[[Exception], None]) -> None:
+        """Sink for a terminal RX-reader failure (unplug). Forwarded to the RxReaderThread's
+        on_fatal; resolved at call time so registration order vs connect() can't strand it."""
+        self._on_lost = cb
+
+    # ---- USB claim helpers ----------------------------------------------
+    def _claim(self) -> None:
+        if self._claimed:
+            return
+        try:
+            if self.dev.is_kernel_driver_active(0):
+                self.dev.detach_kernel_driver(0)
+                logger.info("detached kernel driver from interface 0")
+        except (NotImplementedError, usb.core.USBError) as e:
+            logger.debug("kernel-driver detach skipped: %s", e)
+        try:
+            self.dev.set_configuration()
+        except usb.core.USBError as e:
+            raise IOError(f"set_configuration failed: {e}") from e
+        usb.util.claim_interface(self.dev, 0)
+        self._claimed = True
+
+    def _release(self) -> None:
+        if not self._claimed:
+            return
+        try:
+            usb.util.release_interface(self.dev, 0)
+            usb.util.dispose_resources(self.dev)
+        except usb.core.USBError as e:
+            logger.warning("USB release warning: %s", e)
+        self._claimed = False
+
+    # ---- connect --------------------------------------------------------
+    async def connect(self, progress_cb: Optional[ProgressCallback] = None) -> bool:
+        """Claim, cold bring-up, monitor entry, tune to channel 1."""
+        loop = asyncio.get_event_loop()
+
+        def _progress(pct: float, msg: str) -> None:
+            if progress_cb:
+                progress_cb(pct, msg)
+            logger.info("[%3d%%] %s", int(pct * 100), msg)
+
+        try:
+            _progress(0.10, "Claiming USB interface")
+            await loop.run_in_executor(None, self._claim)
+
+            def init_queues(chip: ChipId) -> None:
+                # rt2x00lib_initialize → rt2x00usb_initialize (rt2x00usb.c:722), then rt2x00queue_init_queues
+                self._rx_usb_endpoint, self._tx_usb_endpoint = find_endpoints(self.dev)
+                self._q_index = [0] * (QID_AC_BK + 1)   # rt2x00queue_reset
+                self._rxwi_size = rxwi_size_for_silicon(chip.silicon_id)
+                self._rx_reader = RxReaderThread(
+                    loop, self._rx_read_once, self._rx_dispatch, name="rt2800usb-rx",
+                    on_fatal=lambda e: self._on_lost and self._on_lost(e))
+                self._rx_reader.start()
+
+            state = await loop.run_in_executor(
+                None,
+                lambda: bring_up(self.transport, init_queues,
+                                 progress=lambda p, m: _progress(0.10 + 0.85 * p, m)),
+            )
+            self.chip_id = state.chip
+            self._eeprom = state.eeprom
+            self._rf_cal = state.rf_cal
+            self._xtal_40mhz = state.xtal_40mhz
+            self.mac_address = ":".join(f"{b:02x}" for b in state.eeprom.mac_address)
+            logger.info(
+                "chip_id: %s rev=0x%04x  EFUSE MAC=%s lna_gain_bg=%d freq_offset=%d "
+                "xtal=%sMHz", self.chip_id.name, self.chip_id.revision, self.mac_address,
+                state.eeprom.lna_gain_bg, state.eeprom.freq_offset,
+                "40" if self._xtal_40mhz else "20",
+            )
+            logger.info(
+                "detected config: silicon=%s rf=0x%04x antenna=%dT%dR freq_off=%d "
+                "ext_lna(bg/a)=%s/%s bt_coex=%s xtal=%sMHz eeprom=%s",
+                self.chip_id.name, state.rf, self._eeprom.txpath, self._eeprom.rxpath,
+                self._eeprom.freq_offset, self._eeprom.has_cap_external_lna_bg,
+                self._eeprom.has_cap_external_lna_a, self._eeprom.has_cap_bt_coexist,
+                "40" if self._xtal_40mhz else "20",
+                "unburned" if self._eeprom.looks_unburned else "burned",
+            )
+
+            if self._rf_cal is not None:
+                logger.debug(
+                    "RF filter cal: bw20=0x%02x bw40=0x%02x bbp25=0x%02x bbp26=0x%02x",
+                    self._rf_cal.calibration_bw20, self._rf_cal.calibration_bw40,
+                    self._rf_cal.bbp25, self._rf_cal.bbp26,
+                )
+
+            # mac80211 monitor-interface start: configure_filter, rt2x00mac_config without
+            # CHANGE_CHANNEL, configure_filter (RX_FILTER_CFG 0x97 then 0x93).
+            await loop.run_in_executor(
+                None,
+                lambda: enable_monitor(
+                    self.transport, self.chip_id.silicon_id,
+                    self._eeprom, self._xtal_40mhz,
+                ),
+            )
+
+            _progress(0.99, "Tuning to default channel 1")
+            await loop.run_in_executor(
+                None, self._rt2x00mac_config, 1, self._channel_kwargs(1))
+            self.current_channel = 1
+
+            self.is_warm = True
+            return True
+
+        except (IOError, usb.core.USBError, NotImplementedError) as e:
+            raise BringUpError("init", str(e)) from e
+
+    # ---- RX loop --------------------------------------------------------
+    # ---- RX callables for the shared RxReaderThread ---------------------
+    # read_once runs on the reader thread; dispatch runs on the event loop.
+
+    def _rx_read_once(self) -> Optional[bytes]:
+        """One blocking bulk-IN read; None on a benign timeout."""
+        return read_rx_burst(self.dev, self._rx_usb_endpoint, self._rxwi_size)
+
+    def _rx_dispatch(self, buf: bytes) -> None:
+        """Decode one RX URB → parse → rx callback (on the loop)."""
+        rx = parse_rx_urb(buf, rxwi_size=self._rxwi_size, rssi_cal=self._rssi_cal)
+        if rx is None or rx.has_fcs_error:
+            return
+        # A 10-byte 0xD4 frame is an ACK (the parser drops control frames); the base tallies it
+        # iff the ACK tap is armed and RA=mpdu[4:10] is a MAC we inject as.
+        if len(rx.mpdu) == 10 and rx.mpdu[0] == 0xD4:
+            self.record_ack(rx.mpdu)
+            return
+        parsed = WlanFrameParser.parse_80211_frame(rx.mpdu, rx.rssi_dbm)
+        if parsed is not None and self._rx_callback is not None:
+            try:
+                self._rx_callback(parsed)
+            except Exception as e:
+                logger.exception("rx_callback raised: %s", e)
+
+    # ---- channel tune ---------------------------------------------------
+    def _channel_kwargs(self, channel: int = 1) -> dict:
+        """Bundle the per-silicon kwargs that set_channel needs.
+
+        RT5392 just wants freq_offset + lna_gain. RT3572 also needs
+        the filter calibration + chain counts + per-band LNA gain +
+        external-LNA flags from NIC_CONF1. RT5592 needs chain counts +
+        BT-coex + xtal selection (but NOT cal_result — RF5592 has no
+        rt2800_rx_filter_calibration step). lna_gain is rt2800_config_lna_gain's
+        for ``channel`` (rt2800lib.c:2401-2437, via rssi_cal_for_channel).
+        """
+        if self._eeprom is None:
+            return {"lna_gain": 0, "freq_offset": 0}
+        lna_gain = rssi_cal_for_channel(self._eeprom, channel).lna_gain
+        kwargs = {
+            "lna_gain": lna_gain,
+            "freq_offset": self._eeprom.freq_offset,
+        }
+        if self.chip_id is not None and self.chip_id.silicon_id == 0x3572:
+            # RT3572's _set_channel writes RFCSR12/13.TX_POWER per tune. On a
+            # BURNED EFUSE the kernel sources these per-channel from TXPOWER_BG/A;
+            # on an UNBURNED one (the user's AWUS051NH v2, NIC_CONF0=0x0000) there
+            # is nothing to decode, so keep the wire-derived defaults the in-tree
+            # driver programs: RFCSR12=0x6b (chain-0 TX_POWER=11) on 2.4 GHz,
+            # chain-1=0 (single TX chain); 5 GHz at 12 pending a burned-unit 5 GHz
+            # capture. [WIRE] captures_rt3572_tx_diff/aireplay.pcap.
+            is_2g = channel <= 14
+            # Raw NIC_CONF0 TXPATH: validate_eeprom rewrites only a 0xFFFF word
+            # (rt2800lib.c:11049-11055), so NIC_CONF0=0x0000 gives txpath 0.
+            txpath = self._eeprom.txpath
+            if self._eeprom.looks_unburned:
+                default_power1, default_power2 = (11, 0) if is_2g else (12, 12)
+            else:
+                default_power1, default_power2 = _default_power(
+                    self._eeprom, 0x3572, channel
+                )
+            kwargs.update(
+                cal_result=self._rf_cal,
+                tx_chain_num=txpath,
+                rx_chain_num=self._eeprom.rxpath,
+                has_cap_bt_coexist=self._eeprom.has_cap_bt_coexist,
+                has_cap_external_lna_a=self._eeprom.has_cap_external_lna_a,
+                default_power1=default_power1,
+                default_power2=default_power2,
+            )
+        elif self.chip_id is not None and self.chip_id.silicon_id == RT_RT5592:
+            # RFCSR49/50 power from TXPOWER_BG1/BG2 (2.4 GHz) or A1/A2 (5 GHz)
+            # (rt2800lib.c:11924-11957); ``eeprom`` makes set_channel run config_txpower.
+            default_power1, default_power2 = _default_power(
+                self._eeprom, RT_RT5592, channel, self._xtal_40mhz
+            )
+            kwargs.update(
+                tx_chain_num=self._eeprom.txpath,
+                rx_chain_num=self._eeprom.rxpath,
+                has_cap_bt_coexist=self._eeprom.has_cap_bt_coexist,
+                has_cap_external_lna_a=self._eeprom.has_cap_external_lna_a,
+                has_cap_external_lna_bg=self._eeprom.has_cap_external_lna_bg,
+                xtal_40mhz=self._xtal_40mhz,
+                iq_cal=self._eeprom.iq_cal,
+                default_power1=default_power1,
+                default_power2=default_power2,
+                eeprom=self._eeprom,
+            )
+        return kwargs
+
+    def _rt2x00mac_config(self, channel: int, kwargs: dict) -> None:
+        """Channel change with RX stopped (rt2x00mac.c:325-347): config_lna_gain, update_survey,
+        the tune, then curr_band's offsets (rt2800lib.c:5682-5691, rt2x00config.c:252)."""
+        rssi_cal = rssi_cal_for_channel(self._eeprom, channel)
+        toggle_rx(self.transport, False)
+        try:
+            self._rssi_cal = dataclasses.replace(self._rssi_cal, lna_gain=rssi_cal.lna_gain)
+            update_survey(self.transport)
+            reconfig_channel(self.transport, self.chip_id.silicon_id, channel, **kwargs)
+            self._rssi_cal = rssi_cal
+        finally:
+            toggle_rx(self.transport, True)
+
+    async def set_channel(self, channel: int, scan: bool = False) -> None:
+        if self.chip_id is None:
+            raise SetChannelError(f"rt5572 set_channel({channel}): connect() must run first")
+        if channel not in self.SUPPORTED_CHANNELS:
+            raise SetChannelError(f"rt5572: channel {channel} not supported")
+        kwargs = self._channel_kwargs(channel)
+        async with self._conf_lock:
+            if channel == self.current_channel:   # mac80211 cfg.c:1068-1070
+                return
+            try:
+                await asyncio.get_event_loop().run_in_executor(
+                    None, self._rt2x00mac_config, channel, kwargs)
+            except (ValueError, NotImplementedError) as e:
+                raise SetChannelError(f"rt5572: {e}") from e
+            self.current_channel = channel
+
+    # ---- TX inject ------------------------------------------------------
+    def _stamp_tx_seq(self, frame: bytes) -> bytes:
+        """Stamp the next running sequence number into the frame's seqctl (bytes 22-23,
+        ``seqnum << 4`` little-endian). The TXWI sets NSEQ=0, so the chip transmits the
+        frame's own seqctl; without this every inject shares seq=0 and a receiver's
+        duplicate filter (or a retransmit histogram) folds them into one. Returns a copy;
+        the caller's bytes are untouched."""
+        if len(frame) < 24:
+            return frame
+        seq = self._tx_seq & 0xFFF
+        self._tx_seq = (self._tx_seq + 1) & 0xFFF
+        buf = bytearray(frame)
+        buf[22:24] = ((seq << 4) & 0xFFFF).to_bytes(2, "little")
+        return bytes(buf)
+
+    async def _inject_frame(self, frame_bytes: bytes) -> None:
+        """Build TXINFO + TXWI (TXWI ACK bit ON for a unicast addr1 so the chip retries up to the
+        global TX_RTY_CFG SHORT_RTY_LIMIT (mac80211 default 7), set at monitor entry)
+        and bulk-OUT ``frame_bytes`` once. The seq is already stamped by the base."""
+        if self.chip_id is None:
+            logger.error("inject_frame: connect() must run first")
+            return
+        txwi_sz = txwi_size_for_silicon(self.chip_id.silicon_id)
+        # 5 GHz has no CCK modulation, so a CCK-tagged frame is armed but never
+        # emitted; 5 GHz TX must be OFDM (MCS 0 = 6 Mbps OFDM).
+        phymode = TXWI_PHYMODE_OFDM if self.current_channel > 14 else TXWI_PHYMODE_CCK
+        if len(frame_bytes) < 2:                         # tx.c:2346-2347
+            return
+        fc = int.from_bytes(frame_bytes[0:2], "little")
+        if len(frame_bytes) < ieee80211_hdrlen(fc):      # tx.c:2349-2353
+            return
+        qid = ieee80211_select_queue_80211(frame_bytes)   # skb_get_queue_mapping (rt2x00mac.c:95)
+        no_ack = False
+        # ieee80211_set_qos_hdr keeps an injected frame's QoS field but takes its Ack Policy (wme.c:202-211)
+        if ieee80211_is_data_qos(fc) and ieee80211_get_qos_ctl(frame_bytes) & IEEE80211_QOS_CTL_ACK_POLICY_NOACK:
+            no_ack = True
+        if len(frame_bytes) < 10:                        # tx.c:1945-1948
+            return
+        if frame_bytes[4] & 0x01:                        # is_multicast_ether_addr (tx.c:1275-1277)
+            no_ack = True
+        if not self.transport.device_present:   # rt2x00mac.c:104-105
+            raise usb.core.USBError("device not present", errno=errno.ENODEV)
+        loop = asyncio.get_event_loop()
+        try:
+            async with self._tx_lock:    # one write at a time: concurrent writes race executor threads
+                entry_idx = self._q_index[qid]   # rt2x00queue_get_entry(queue, Q_INDEX)
+                # rt2x00queue_index_inc; queue->limit is 16 (rt2800usb.c:738)
+                self._q_index[qid] += 1
+                if self._q_index[qid] >= 16:
+                    self._q_index[qid] = 0
+                sent = await loop.run_in_executor(
+                    None,
+                    lambda: _tx_inject_frame(
+                        self.dev, frame_bytes, qid=qid, entry_idx=entry_idx,
+                        ep=self._tx_usb_endpoint[qid],
+                        txwi_size=txwi_sz, use_no_ack=no_ack,
+                        phymode=phymode,
+                    ),
+                )
+        except usb.core.USBError as e:
+            # A sync bulk-OUT error is a URB completion status: the C only flags the entry
+            # (rt2x00usb.c:278-279); a missing device or endpoint is gone (rt2x00usb.c:25-26).
+            if is_device_gone(e) or e.errno == errno.ENOENT:
+                self.transport.device_present = False
+                raise usb.core.USBError("device not present", errno=errno.ENODEV) from e
+            logger.debug("rt5572 inject_frame USBError: %s", e)
+            return
+        logger.log(TRACE, "inject_frame: ch=%d len=%d txwi=%dB phymode=%d bulk-OUT accepted %d bytes",
+                          self.current_channel, len(frame_bytes), txwi_sz, phymode, sent)
+
+    async def _enable_rx_acks(self) -> None:
+        """No-op: the Ralink monitor RX filter (RX_FILTER_CFG=0x93, DROP_ACK + DROP_NOT_TO_ME
+        clear) already admits the AP's ACK control frames to any RA, so there is nothing to
+        enable on the chip (the base arms the tally). Not enter_active_monitor, which makes
+        the chip EMIT ACKs."""
+        return
+
+    async def _disable_rx_acks(self) -> None:
+        """No-op, matching ``_enable_rx_acks``: the monitor RX filter is left untouched."""
+        return
+
+    async def enter_active_monitor(self, mac: bytes, bssid: Optional[bytes] = None) -> bytes:
+        """Program ``mac`` as the self-MAC with UNICAST_TO_ME_MASK=0xff so the
+        autoresponder HW-ACKs frames to it. RX stays promiscuous and the AP's replies
+        are addressed to ``mac``, so they still arrive. Reversed by exit_active_monitor."""
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, write_mac_address, self.transport, bytes(mac))
+        return bytes(mac)
+
+    async def exit_active_monitor(self) -> None:
+        """Clear the self-MAC to zero, the C's no-address state (rt2x00config.c:45-51,
+        rt2x00mac.c:299-303) and the monitor bring-up state."""
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, write_mac_address, self.transport, bytes(6))
+
+    async def close(self) -> None:
+        if self._rx_reader is not None:
+            await self._rx_reader.stop()
+            self._rx_reader = None
+        self._release()
+        logger.debug("rt2800usb driver closed")

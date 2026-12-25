@@ -1,0 +1,140 @@
+# Firmware provenance
+
+Wifit3 is licensed **GPL-2.0-only**, but the 26 firmware blobs it ships under
+`src/wifit3/chips/<chip>/assets/` (`*.bin`, plus the ath9k `*.fw`) are **not** GPL. Each is a vendor binary that the
+silicon needs loaded at bring-up, redistributed here *verbatim* under its own
+manufacturer's license, exactly as Linux's
+[`linux-firmware`](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git)
+repository ships them, and documented the same way that repo's `WHENCE` manifest does.
+None of these blobs are a derivative of the GPLv2 driver code we ported; they pass through
+untouched.
+
+Every blob was **byte-verified against its upstream** before shipping: either against the
+canonical `linux-firmware` copy (SHA-256 / byte-diff), or against the vendor DKMS source's
+embedded C array, and in most cases re-derived from the chip's own cold-boot pcap and
+diffed against that copy. The per-chip ground-truth docs (`chips/<chip>/<CHIP>.md`) carry
+the verification detail, frame ranges, and hashes; this file is the licensing summary.
+
+## The blobs
+
+| Blob | Chip(s) | Upstream source | Redistribution license | Byte-verified? |
+|---|---|---|---|---|
+| `rtl8188fufw.bin` | RTL8188FTV (vendor DKMS) | `linux-firmware` `rtlwifi/rtl8188fufw.bin` (== kelebek333 `rtl8188fu` C array) | Realtek redistributable (`LICENCE.rtlwifi_firmware.txt`) | ✅ SHA-256 == linux-firmware copy |
+| `rtl8192fufw.bin` | RTL8192FU (mainline) | `linux-firmware` `rtlwifi/rtl8192fufw.bin` v7.3 (efcf2f10, 2024-10-17) | Realtek redistributable (`LICENCE.rtlwifi_firmware.txt`) | ✅ SHA-256 `3001f8b5…` == linux-firmware HEAD == the Kali capture's loaded blob; FW download byte-exact in `verify_pcap` (31136 B) |
+| `rtl8192eu_nic.bin` | RTL8192EU (mainline) | `linux-firmware` `rtlwifi/rtl8192eu_nic.bin` | Realtek redistributable (`LICENCE.rtlwifi_firmware.txt`) | ✅ SHA-256 `b15bc955…` (32286 B), byte-identical to the installed `/lib/firmware` copy; downloads and starts on hardware (the ported driver reaches firmware init-ready and decodes RX). `verify_pcap` byte-diff still pending a capture |
+| `rtl8192cufw_TMSC.bin`, `rtl8192cufw_A.bin`, `rtl8192cufw_B.bin` | RTL8188CUS / RTL8192CU (mainline rtlwifi) | `linux-firmware` `rtlwifi/rtl8192cufw_{TMSC,A,B}.bin` | Realtek redistributable (`LICENCE.rtlwifi_firmware.txt`) | ✅ TMSC: FW download byte-exact in `verify_pcap` (16094 B payload, v88.2, SHA-256 `c083f2db…`); A `32846065…`, B `479e5e67…` |
+| `rtl8812au_fw.bin` | RTL8812AU (vendor DKMS) | morrownr `8812au` DKMS `hal/rtl8812a` (`array_mp_8812a_fw_nic`) | Realtek redistributable (same Realtek FW terms) | ✅ golden-hash vs vendor C array (27030 B) |
+| `rtl8814au_fw.bin` | RTL8814AU (vendor DKMS) | morrownr `8814au` DKMS `hal8814a_fw.c` (`array_mp_8814a_fw_nic`) | Realtek redistributable (same Realtek FW terms) | ✅ vendor C array == pcap bulk payload (68320 B) |
+| `rtl8821au_fw.bin` | RTL8821AU (vendor DKMS) | [Lucid-Duck PR #194](https://github.com/morrownr/8821au-20210708/pull/194) `morrownr/8821au-20210708` DKMS `hal/rtl8821a` (vendor FW array) | Realtek redistributable (same Realtek FW terms) | ✅ FW page-write byte-exact in `verify_pcap` (30880 B) |
+| `rtl8821cu_fw_nic.bin` | RTL8821CU (vendor DKMS) | morrownr `8821cu` DKMS v5.12.0.4 `hal/rtl8821c/hal8821c_fw.c` (`array_mp_8821c_fw_nic`) | Realtek redistributable (same Realtek FW terms) | ✅ SHA-256 `e9f51684…` (138984 B) == vendor C array |
+| `rtl8822bu_fw.bin` | RTL8822BU (vendor DKMS) | morrownr `88x2bu` DKMS (`array_mp_8822b_fw_nic` v30.20) | Realtek redistributable (same Realtek FW terms) | ✅ download byte-exact in `verify_pcap` (161240 B) |
+| `rtl8822c_fw_nic.bin` | RTL8822CU (vendor DKMS) | `rtl88x2cu` GPL `hal/rtl8822c/hal8822c_fw.c` (`array_mp_8822c_fw_nic` v9.17) | Realtek redistributable (same Realtek FW terms) | ✅ HALMAC container parse (v9.17, 200624 B) |
+| `rtl8188eufw.bin` (dkms) | RTL8188EUS (vendor DKMS) | aircrack-ng/kimocoder `8188eus` DKMS (`array_mp_8188e_t_fw_nic`) | Realtek redistributable (`LICENCE.rtlwifi_firmware.txt`) | ✅ SHA-256 == linux-firmware copy |
+| `rtw8852a_fw-1.bin` | RTL8852AU (vendor DKMS) | [morrownr `rtw89`](https://github.com/morrownr/rtw89) DKMS `firmware/rtw8852a_fw-1.bin` v0.13.36.2 (`52acc807`) | Realtek redistributable (`LICENCE.rtlwifi_firmware.txt`) | ✅ SHA-256 `fdb5513c…` (1958648 B) == the DKMS copy; FW download byte-exact in `verify_pcap` |
+| `rtw8922a_fw-4.bin` | RTL8922AU (vendor DKMS) | `linux-firmware` `rtw89/rtw8922a_fw-4.bin` | Realtek redistributable (`LICENCE.rtlwifi_firmware.txt`) | ✅ SHA-256 `d11927f5…` (1849226 B) == linux-firmware copy |
+| `mt7601u.bin` | MT7601U | `linux-firmware` `mediatek/mt7601u.bin` | Ralink/MediaTek redistributable (`LICENCE.ralink_a_mediatek_company_firmware`) | ✅ SHA-256 `4511b1d8…` (45412 B) == linux-firmware copy |
+| `WIFI_MT7961_patch_mcu_1_2_hdr.bin` | MT7921AU | `linux-firmware` `mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin` | MediaTek redistributable (`LICENCE.mediatek`) | ✅ SHA-256 vs linux-firmware |
+| `WIFI_RAM_CODE_MT7961_1.bin` | MT7921AU | `linux-firmware` `mediatek/WIFI_RAM_CODE_MT7961_1.bin` | MediaTek redistributable (`LICENCE.mediatek`) | ✅ SHA-256 vs linux-firmware |
+| `WIFI_MT7925_PATCH_MCU_1_1_hdr.bin` | MT7925AU | `linux-firmware` `mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin` | MediaTek redistributable (`LICENCE.mediatek`) | ✅ FW download byte-exact in `verify_pcap` (197792 B, sha256 `8b68c73d…`) |
+| `WIFI_RAM_CODE_MT7925_1_1.bin` | MT7925AU | `linux-firmware` `mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin` | MediaTek redistributable (`LICENCE.mediatek`) | ✅ FW download byte-exact in `verify_pcap` (1246968 B, sha256 `f156ca10…`) |
+| `mt7662.bin` | MT7612U (MT76x2U) | `linux-firmware` `mediatek/mt7662.bin` | Ralink/MediaTek redistributable (`LICENCE.ralink_a_mediatek_company_firmware`) | ✅ shipped unmodified (file SHA-256 `f7e52492…`); ILM + DLM == the pcap bulk payload |
+| `mt7662_rom_patch.bin` | MT7612U (MT76x2U) | `linux-firmware` `mediatek/mt7662_rom_patch.bin` | Ralink/MediaTek redistributable (`LICENCE.ralink_a_mediatek_company_firmware`) | ✅ shipped unmodified (file SHA-256 `6f0e8712…`); `[30:]` == the pcap bulk payload |
+| `mt7610e.bin` | MT7610U (MT76x0U) | `linux-firmware` `mediatek/mt7610e.bin` | MediaTek redistributable (`LICENCE.mediatek`) | ✅ pcap body == `mt7610e.bin[32:]` |
+| `mt7610u.bin` | MT7610U (MT76x0U) | `linux-firmware` `mediatek/mt7610u.bin` | MediaTek redistributable (`LICENCE.mediatek`) | ✅ shipped verbatim (kernel fallback variant) |
+| `rt2870.bin` | RT5572, RT3572, RT5370, RT5372, RT3070, RT2870 (RT2800USB) | `linux-firmware` `rt2870.bin` | Ralink redistributable (`LICENCE.ralink-firmware.txt`) | ✅ shipped unmodified (8192 B, md5 `5f36cd9c…`); driver uploads the 4 KB section `rt2800usb_write_firmware` picks: the first for an RT2872 or RT3070 die, the second otherwise |
+| `htc_9271-1.4.0.fw` | AR9271 (ath9k_htc, v2) | `linux-firmware` `ath9k_htc/htc_9271-1.4.0.fw` | Atheros redistributable (`LICENCE.atheros_firmware`) | ✅ md5 `4ed467d4…`, wire FW-download (13 chunks) == blob on all 3 pcaps |
+
+Notes:
+
+- **One blob, two sections.** The Ralink ports ship `linux-firmware` `rt2870.bin` itself: an RT2872 or
+  RT3070 die uploads the first 4 KB, RT3071/RT3572/RT5370/RT5372/RT5572 the second. In `WHENCE`,
+  `rt3070.bin` is a symlink to `rt2870.bin`, and `rt3071.bin` is documented as "a copy of
+  bytes 4096-8191 of rt2870.bin."
+- **RTL8814AU.** The vendor-DKMS (`rtl8814au_dkms`) port carries the 68320-byte Realtek 8814a
+  firmware. `linux-firmware` now ships it as `rtw88/rtw8814a_fw.bin`; the DKMS copy was verified
+  against the vendor C array (`array_mp_8814a_fw_nic`).
+- **Vendor-DKMS Realtek blobs** are embedded as C `data` arrays inside the GPLv2 DKMS
+  driver source rather than shipped as standalone files. The *driver code* is GPLv2; the
+  embedded firmware payload is Realtek's redistributable binary and is governed by the same
+  Realtek firmware terms as the mainline copies (`LICENCE.rtlwifi_firmware.txt`). We extract
+  the array to a `.bin` and ship it unmodified.
+- **MT7612U firmware is `mt7662.bin`, not `mt7662u.bin`.** The mainline `mt76x2u` USB driver
+  requests `MT7662_FIRMWARE` / `MT7662_ROM_PATCH` = `mt7662.bin` / `mt7662_rom_patch.bin`
+  (`mt76x2/mt76x2.h`, `usb_mcu.c`), the same files the PCIe `mt76x2e` driver uses. Our
+  blobs are these two files, unmodified (ILM+DLM == `mt7662.bin[32:]`; rom-patch body ==
+  `mt7662_rom_patch.bin[30:]`, after the 30-byte `mt76x02_patch_header`). The similarly
+  named `mt7662u.bin` (a different, larger build that `WHENCE` files under `mt76x2u` /
+  `LICENCE.mediatek`) is *not* what mainline loads or what wifit3 ships, called out here so
+  the provenance and the governing license stay correct.
+
+## Per-vendor license summary
+
+The blobs group under four vendor licenses, mirroring `linux-firmware`'s `WHENCE`. The
+verbatim `linux-firmware` `LICENCE.*` file for each blob now ships next to it in that chip's
+`assets/` directory, so the license travels with the binary in the repo, the built wheel, and
+the PyInstaller bundle. The governing-license wording quoted below is from that same file.
+
+### Realtek — `LICENCE.rtlwifi_firmware.txt`
+
+Covers the `rtw88/rtw88xx`, `rtw89/rtw8852a_fw-1`, `rtw89/rtw8922a_fw-4` and `rtlwifi/rtl8188eufw` / `rtlwifi/rtl8188fufw` blobs, and (by the same Realtek terms)
+the vendor-DKMS Realtek blobs. `WHENCE` marks every one:
+
+> Licence: Redistributable. See LICENCE.rtlwifi_firmware.txt for details.
+
+The license itself (Copyright (c) 2010, Realtek Semiconductor Corporation) permits
+redistribution and use **in binary form, without modification**, provided redistributions
+reproduce the copyright notice and disclaimer; it explicitly forbids reverse engineering,
+decompilation, or disassembly, and grants a limited patent license for use alone or in
+combination with an OSI-approved open-source-licensed operating system.
+
+### MediaTek — `LICENCE.mediatek`
+
+Covers the MT7921AU (`WIFI_MT7961_*`, `WIFI_RAM_CODE_MT7961_*`), MT7925AU
+(`WIFI_MT7925_PATCH_MCU_1_1_hdr`, `WIFI_RAM_CODE_MT7925_1_1`, filed under `mediatek/mt7925/`),
+and MT7610U (`mt7610e`/`mt7610u`) blobs. (The MT7612U `mt7662*` blobs are **not** here:
+`WHENCE` files them under the Ralink/MediaTek license below.) `WHENCE` marks the MediaTek blobs:
+
+> Licence: Redistributable. See LICENCE.mediatek for details.
+
+The license reads, in full:
+
+> MediaTek Inc. grants permission to use and redistribute aforementioned firmware files for
+> the use with devices containing MediaTek chipsets, but not as part of the Linux kernel or
+> in any other form which would require these files themselves to be covered by the terms of
+> the GNU General Public License or the GNU Lesser General Public License.
+
+(Distributed WITHOUT ANY WARRANTY.) This is the explicit upstream basis for keeping the
+blobs *out* of the GPL boundary: they are bundled data, not part of the GPL-2.0-only
+codebase.
+
+### Ralink — `LICENCE.ralink-firmware.txt`
+
+The RT2800USB-family blob `rt2870.bin` falls under the original Ralink firmware license. `WHENCE` marks
+`rt2870.bin`:
+
+> Licence: Redistributable. See LICENCE.ralink-firmware.txt for details
+
+The license (Copyright (c) 2007, Ralink Technology Corporation) permits redistribution and
+use **in binary form, without modification** provided redistributions reproduce the
+copyright notice and disclaimer; no reverse engineering, decompilation, or disassembly; with
+the same limited patent license as the Realtek terms above.
+
+### Ralink / MediaTek — `LICENCE.ralink_a_mediatek_company_firmware`
+
+Covers the MT7601U blob (`mt7601u.bin`) and the MT7612U (MT76x2U) blobs: `mt7662.bin` and
+`mt7662_rom_patch.bin`. The MT7612U is USB,
+but the mainline `mt76x2u` driver loads the same `mt7662.bin` / `mt7662_rom_patch.bin` the
+PCIe `mt76x2e` driver does, and `WHENCE` files those under driver `mt76x2e`:
+
+> Licence: Redistributable. See LICENCE.ralink_a_mediatek_company_firmware for details
+
+The license (Copyright (c) 2013, Ralink, A MediaTek Company) carries terms identical to the
+2007 Ralink license above: binary redistribution provided the copyright notice and disclaimer
+are reproduced, no reverse engineering, and the same limited patent license.
+
+---
+
+*Every new firmware blob added under `chips/<chip>/assets/` must be recorded in this file:
+its provenance and redistribution terms from the `linux-firmware` `WHENCE` manifest, and a
+byte-verification against `linux-firmware` (or the vendor source it was extracted from). See
+`docs/porting/FINAL-CHECKLIST.md` → "Credits and licensing".*

@@ -1,0 +1,4 @@
+# Per-session diagnostic captures of our driver.
+# These are working artifacts (pcap, main.log, wire.txt), not source.
+*
+!.gitignore

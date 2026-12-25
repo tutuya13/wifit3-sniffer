@@ -1,0 +1,32 @@
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 虚拟环境
+.venv/
+venv/
+
+# PyInstaller 构建产物
+build/
+dist/
+
+# 测试与抓包产物（仅根目录）
+/.qa_tmp/
+/.up_tmp/
+/*.pcap
+/*.pcapng
+/*.log
+
+# 内部工作文件与历史备份
+.workbuddy/
+.upgrade_tmp/
+
+# 编辑器 / 系统
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

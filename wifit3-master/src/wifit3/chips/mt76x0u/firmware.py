@@ -1,0 +1,362 @@
+"""MT76x0U firmware upload: mt76x0/usb_mcu.c, mt76x02_usb_mcu.c, and the chip on/off of mt76x0/init.c."""
+from __future__ import annotations
+
+import logging
+import struct
+import time
+from pathlib import Path
+from typing import Callable, Optional
+
+import usb.util
+
+from .constants import (
+    CPU_TX_PORT,
+    FW_READY_POLL_INTERVAL_MS,
+    FW_READY_POLL_TIMEOUT_MS,
+    INTER_CHUNK_SLEEP_MS,
+    MCU_FW_URB_MAX_PAYLOAD,
+    MT7610E_FIRMWARE,
+    MT7610U_FIRMWARE,
+    MT76X02_FW_HEADER_SIZE,
+    MT_CMB_CTRL,
+    MT_CMB_CTRL_PLL_LD,
+    MT_CMB_CTRL_XTAL_RDY,
+    MT_CMD_HDR_LEN,
+    MT_EP_OUT_INBAND_CMD,
+    MT_FCE_DMA_ADDR,
+    MT_FCE_DMA_LEN,
+    MT_FCE_PDMA_GLOBAL_CONF,
+    MT_FCE_PSE_CTRL,
+    MT_FCE_SKIP_FS,
+    MT_MAC_CSR0,
+    MT_MAC_SYS_CTRL,
+    MT_MAC_SYS_CTRL_PRE_FW_VALUE,
+    MT_MCU_COM_REG0,
+    MT_MCU_COM_REG0_FW_READY,
+    MT_MCU_DLM_OFFSET,
+    MT_MCU_IVB_SIZE,
+    MT_MCU_MSG_LEN_MASK,
+    MT_MCU_MSG_PORT_SHIFT,
+    MT_MCU_MSG_TYPE_CMD,
+    MT_TX_CPU_FROM_FCE_BASE_PTR,
+    MT_TX_CPU_FROM_FCE_CPU_DESC_IDX,
+    MT_TX_CPU_FROM_FCE_MAX_COUNT,
+    MT_USB_DMA_CFG,
+    MT_USB_DMA_CFG_RX_BULK_AGG_EN,
+    MT_USB_DMA_CFG_RX_BULK_AGG_TOUT_MASK,
+    MT_USB_DMA_CFG_RX_BULK_EN,
+    MT_USB_DMA_CFG_RX_DROP_OR_PAD,
+    MT_USB_DMA_CFG_TX_BULK_EN,
+    MT_USB_DMA_CFG_UDMA_TX_WL_DROP,
+    MT_VEND_DEV_MODE,
+    MT_WLAN_FUN_CTRL,
+    MT_WLAN_FUN_CTRL_FRC_WL_ANT_SEL,
+    MT_WLAN_FUN_CTRL_GPIO_OUT_EN,
+    MT_WLAN_FUN_CTRL_WLAN_CLK_EN,
+    MT_WLAN_FUN_CTRL_WLAN_EN,
+    MT_WLAN_FUN_CTRL_WLAN_RESET,
+    MT_WLAN_FUN_CTRL_WLAN_RESET_RF,
+    POST_FW_RESET_SLEEP_MS,
+)
+from .transport import MT76x0UTransport
+
+logger = logging.getLogger(__name__)
+
+ProgressCb = Optional[Callable[[float, str], None]]
+
+ASSETS_DIR = Path(__file__).parent / "assets"
+
+
+# `mt76x02_wait_for_mac` budget: 500 iterations × 5-10ms = ~3.75 s max.
+WAIT_FOR_MAC_MAX_ITERS = 500
+WAIT_FOR_MAC_SLEEP_MS = 7.5
+
+# FCE config values, [SRC] mt76x0/usb_mcu.c:136-142
+FCE_BASE_PTR_VAL = 0x400230
+FCE_MAX_COUNT_VAL = 1
+FCE_PDMA_GLOBAL_CONF_VAL = 0x44
+FCE_SKIP_FS_VAL = 3
+USB_DMA_CFG_AGG_TOUT = 0x20
+
+
+class FirmwareError(RuntimeError):
+    """Bring-up failed somewhere in mt76x0u_load_firmware."""
+
+
+def mt76x0_get_firmware() -> bytes:
+    """mt76x0_get_firmware [SRC] mt76x0/usb_mcu.c:67-83: mt7610e.bin, else mt7610u.bin."""
+    fw_file = ASSETS_DIR / MT7610E_FIRMWARE
+    if not fw_file.exists():
+        logger.info("%s not found, switching to %s", MT7610E_FIRMWARE, MT7610U_FIRMWARE)
+        fw_file = ASSETS_DIR / MT7610U_FIRMWARE
+        if not fw_file.exists():
+            raise FirmwareError(f"{MT7610U_FIRMWARE} not found in {ASSETS_DIR}")
+    return fw_file.read_bytes()
+
+
+class FirmwareUploader:
+    """mt76x0u_load_firmware and the mt76x0_init_hardware steps around it."""
+
+    def __init__(self, transport: MT76x0UTransport,
+                 progress_cb: ProgressCb = None):
+        self.t = transport
+        self.progress_cb = progress_cb
+
+    # ---- Progress reporter ----------------------------------------------
+    def _report(self, pct: float, msg: str) -> None:
+        logger.info("[%5.1f%%] %s", pct * 100, msg)
+        if self.progress_cb is not None:
+            self.progress_cb(pct, msg)
+
+    # ---- Sub-steps ------------------------------------------------------
+    def _set_wlan_state(self, val: int, enable: bool) -> None:
+        """mt76x0_set_wlan_state [SRC] mt76x0/init.c:16-42."""
+        if enable:
+            val |= MT_WLAN_FUN_CTRL_WLAN_EN | MT_WLAN_FUN_CTRL_WLAN_CLK_EN
+        else:
+            val &= ~MT_WLAN_FUN_CTRL_WLAN_EN
+        self.t.write32(MT_WLAN_FUN_CTRL, val)
+
+        if enable:
+            mask = MT_CMB_CTRL_XTAL_RDY | MT_CMB_CTRL_PLL_LD
+            # mt76_poll(..., 2000): up to 201 reads. [SRC] util.c:14-21
+            for _ in range(2000 // 10 + 1):
+                if (self.t.read32(MT_CMB_CTRL) & mask) == mask:
+                    return
+            logger.error("PLL and XTAL check failed")
+
+    def chip_onoff(self, enable: bool, reset: bool, label: str = "") -> None:
+        """mt76x0_chip_onoff [SRC] mt76x0/init.c:44-69."""
+        val = self.t.read32(MT_WLAN_FUN_CTRL)
+        logger.debug("chip_onoff(enable=%s, reset=%s) %s: initial WLAN_FUN_CTRL=0x%08x  "
+                    "(WLAN_EN=%d, WLAN_CLK_EN=%d)",
+                    enable, reset, label, val,
+                    1 if val & MT_WLAN_FUN_CTRL_WLAN_EN else 0,
+                    1 if val & MT_WLAN_FUN_CTRL_WLAN_CLK_EN else 0)
+
+        if reset:
+            val |= MT_WLAN_FUN_CTRL_GPIO_OUT_EN
+            val &= ~MT_WLAN_FUN_CTRL_FRC_WL_ANT_SEL
+            if val & MT_WLAN_FUN_CTRL_WLAN_EN:
+                logger.debug("chip_onoff: WLAN_EN was set — running reset cycle")
+                val_with_reset = val | (
+                    MT_WLAN_FUN_CTRL_WLAN_RESET
+                    | MT_WLAN_FUN_CTRL_WLAN_RESET_RF
+                )
+                self.t.write32(MT_WLAN_FUN_CTRL, val_with_reset)
+                val &= ~(MT_WLAN_FUN_CTRL_WLAN_RESET
+                         | MT_WLAN_FUN_CTRL_WLAN_RESET_RF)
+
+        self.t.write32(MT_WLAN_FUN_CTRL, val)
+
+        self._set_wlan_state(val, enable=enable)
+
+    def wait_for_mac(self) -> int:
+        """mt76x02_wait_for_mac [SRC] mt76x02_mac.h:149-168."""
+        for _ in range(WAIT_FOR_MAC_MAX_ITERS):
+            val = self.t.read32(MT_MAC_CSR0)
+            if val not in (0, 0xFFFFFFFF):
+                logger.debug("MAC ready: MAC_CSR0=0x%08x", val)
+                return val
+            time.sleep(WAIT_FOR_MAC_SLEEP_MS / 1000)
+        raise FirmwareError("wait_for_mac timed out (MAC_CSR0 stayed 0 / ~0)")
+
+    def firmware_running(self) -> bool:
+        """`mt76x0_firmware_running`. [SRC] mt76x0/mcu.h:43"""
+        return self.t.read32(MT_MCU_COM_REG0) == 1
+
+    def fw_reset(self) -> None:
+        """mt76x02u_mcu_fw_reset [SRC] mt76x02_usb_mcu.c:207-212; the return is ignored."""
+        self.t.mt76u_vendor_request(MT_VEND_DEV_MODE, usb.util.CTRL_OUT | usb.util.CTRL_TYPE_VENDOR,
+                                    0x1, 0, b"")
+
+    # ---- Per-chunk upload --------------------------------------------
+    def _upload_chunk(self, buf: bytearray, chunk_data: bytes, dst_addr: int) -> None:
+        """__mt76x02u_mcu_fw_send_data [SRC] mt76x02_usb_mcu.c:215-251; a failed bulk write raises."""
+        length = len(chunk_data)
+        info = ((CPU_TX_PORT << MT_MCU_MSG_PORT_SHIFT)
+                | (length & MT_MCU_MSG_LEN_MASK)
+                | MT_MCU_MSG_TYPE_CMD)
+        buf[0:4] = struct.pack("<I", info)
+        buf[4:4 + length] = chunk_data
+        buf[4 + length:8 + length] = bytes(4)
+
+        self.t.single_wr(MT_FCE_DMA_ADDR, dst_addr)
+        length = (length + 3) & ~3
+        self.t.single_wr(MT_FCE_DMA_LEN, length << 16)
+
+        data_len = MT_CMD_HDR_LEN + length + 4
+        self.t.bulk_out(self.t.out_ep[MT_EP_OUT_INBAND_CMD], bytes(buf[:data_len]), timeout_ms=1000)
+
+        idx = self.t.read32(MT_TX_CPU_FROM_FCE_CPU_DESC_IDX)
+        self.t.write32(MT_TX_CPU_FROM_FCE_CPU_DESC_IDX, idx + 1)
+
+    def _upload_section(self, data: bytes, base_addr: int,
+                        section_name: str, section_pct_start: float,
+                        section_pct_end: float) -> None:
+        """mt76x02u_mcu_fw_send_data [SRC] mt76x02_usb_mcu.c:253-277."""
+        buf = bytearray(MCU_FW_URB_MAX_PAYLOAD)
+        max_len = MCU_FW_URB_MAX_PAYLOAD - 8
+        offset = 0
+        chunk_n = 0
+        total = len(data)
+        while offset < total:
+            this_len = min(max_len, total - offset)
+            chunk = data[offset:offset + this_len]
+            self._upload_chunk(buf, chunk, base_addr + offset)
+            chunk_n += 1
+            offset += this_len
+            pct = section_pct_start + (
+                (offset / total) * (section_pct_end - section_pct_start)
+            )
+            self._report(pct,
+                         f"{section_name} chunk {chunk_n}: {offset}/{total} bytes")
+            time.sleep(INTER_CHUNK_SLEEP_MS / 1000)
+
+    def trigger_ivb(self, ivb: bytes) -> None:
+        """[SRC] mt76x0/usb_mcu.c:47-51: only err < 0 fails, not a short count."""
+        ret = self.t.mt76u_vendor_request(MT_VEND_DEV_MODE, usb.util.CTRL_OUT | usb.util.CTRL_TYPE_VENDOR,
+                                          0x12, 0, ivb)
+        if ret is None:
+            raise FirmwareError("IVB vendor request failed")
+
+    def wait_fw_ready(self) -> int:
+        """`mt76_poll_msec(MT_MCU_COM_REG0, 1, 1, 1000)`; returns the read count. [SRC] util.c:32-39"""
+        reads = FW_READY_POLL_TIMEOUT_MS // FW_READY_POLL_INTERVAL_MS + 1
+        for polls in range(1, reads + 1):
+            if self.t.read32(MT_MCU_COM_REG0) & MT_MCU_COM_REG0_FW_READY:
+                return polls
+            time.sleep(FW_READY_POLL_INTERVAL_MS / 1000)
+        raise FirmwareError("Firmware failed to start")
+
+    # ---- Header parsing ---------------------------------------------
+    @staticmethod
+    def parse_fw_header(fw_bytes: bytes) -> dict:
+        """Parse the 32-byte `mt76x02_fw_header`. [SRC] mt76x02_mcu.h:71-78."""
+        if len(fw_bytes) < MT76X02_FW_HEADER_SIZE:
+            raise FirmwareError(
+                f"FW too short: {len(fw_bytes)} < {MT76X02_FW_HEADER_SIZE}"
+            )
+        ilm_len, dlm_len, build_ver, fw_ver = struct.unpack_from(
+            "<IIHH", fw_bytes, 0
+        )
+        build_time = (
+            fw_bytes[16:32].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        )
+        expected_total = MT76X02_FW_HEADER_SIZE + ilm_len + dlm_len
+        if len(fw_bytes) != expected_total:
+            raise FirmwareError(
+                f"FW size mismatch: got {len(fw_bytes)} bytes, "
+                f"header says {expected_total} (ilm={ilm_len}, dlm={dlm_len})"
+            )
+        if ilm_len <= MT_MCU_IVB_SIZE:
+            raise FirmwareError(
+                f"FW ilm_len={ilm_len} <= MT_MCU_IVB_SIZE={MT_MCU_IVB_SIZE}"
+            )
+        return {
+            "ilm_len": ilm_len,
+            "dlm_len": dlm_len,
+            "build_ver": build_ver,
+            "fw_ver": fw_ver,
+            "build_time": build_time,
+            "fw_ver_str": f"{(fw_ver >> 12) & 0xf}.{(fw_ver >> 8) & 0xf}.{fw_ver & 0xf:02d}",
+        }
+
+    def load_firmware(self) -> dict:
+        """`mt76x0u_load_firmware`. Returns {skipped, polls, header}; raises FirmwareError."""
+        self.t.write32(MT_USB_DMA_CFG,
+                       MT_USB_DMA_CFG_RX_BULK_EN | MT_USB_DMA_CFG_TX_BULK_EN)
+
+        if self.firmware_running():
+            self._report(1.00, "Firmware already running")
+            return {"skipped": True, "polls": 0, "header": None}
+
+        fw_bytes = mt76x0_get_firmware()
+        header = self.parse_fw_header(fw_bytes)
+        body = fw_bytes[MT76X02_FW_HEADER_SIZE:]
+        ivb = body[:MT_MCU_IVB_SIZE]
+        ilm_remainder = body[MT_MCU_IVB_SIZE:header["ilm_len"]]
+        dlm = body[header["ilm_len"]:header["ilm_len"] + header["dlm_len"]]
+
+        self._report(0.00, f"FW: ver {header['fw_ver_str']}  "
+                            f"build 0x{header['build_ver']:04x}  "
+                            f"time {header['build_time']!r}  "
+                            f"(ilm={header['ilm_len']} dlm={header['dlm_len']})")
+
+        self.t.write32(MT_MAC_SYS_CTRL, MT_MAC_SYS_CTRL_PRE_FW_VALUE)
+
+        self.t.set_bits(
+            MT_USB_DMA_CFG,
+            MT_USB_DMA_CFG_RX_BULK_EN
+            | MT_USB_DMA_CFG_TX_BULK_EN
+            | (USB_DMA_CFG_AGG_TOUT & MT_USB_DMA_CFG_RX_BULK_AGG_TOUT_MASK),
+        )
+
+        self._report(0.08, "fw_reset (DEV_MODE wValue=0x1)")
+        self.fw_reset()
+        time.sleep(POST_FW_RESET_SLEEP_MS / 1000)
+
+        self.t.write32(MT_FCE_PSE_CTRL, 1)
+
+        self.t.write32(MT_TX_CPU_FROM_FCE_BASE_PTR, FCE_BASE_PTR_VAL)
+        self.t.write32(MT_TX_CPU_FROM_FCE_MAX_COUNT, FCE_MAX_COUNT_VAL)
+        self.t.write32(MT_FCE_PDMA_GLOBAL_CONF, FCE_PDMA_GLOBAL_CONF_VAL)
+        self.t.write32(MT_FCE_SKIP_FS, FCE_SKIP_FS_VAL)
+
+        val = self.t.read32(MT_USB_DMA_CFG)
+        self.t.write32(MT_USB_DMA_CFG, val | MT_USB_DMA_CFG_UDMA_TX_WL_DROP)
+        self.t.write32(MT_USB_DMA_CFG, val & ~MT_USB_DMA_CFG_UDMA_TX_WL_DROP)
+
+        # PSE_CTRL is rewritten whatever the upload returned. [SRC] mt76x0/usb_mcu.c:150-154
+        try:
+            self._report(0.10, "upload ILM remainder")
+            self._upload_section(
+                ilm_remainder,
+                base_addr=MT_MCU_IVB_SIZE,
+                section_name="ILM",
+                section_pct_start=0.10,
+                section_pct_end=0.85,
+            )
+            self._report(0.85, "upload DLM")
+            self._upload_section(
+                dlm,
+                base_addr=MT_MCU_DLM_OFFSET,
+                section_name="DLM",
+                section_pct_start=0.85,
+                section_pct_end=0.95,
+            )
+            self._report(0.96, "trigger IVB (DEV_MODE wValue=0x12, 64B payload)")
+            self.trigger_ivb(ivb)
+            self._report(0.98, "poll MT_MCU_COM_REG0 for FW_READY")
+            polls = self.wait_fw_ready()
+        finally:
+            self.t.write32(MT_FCE_PSE_CTRL, 1)
+
+        self._report(1.00, f"FW_READY ack after {polls} poll(s)")
+        return {"skipped": False, "polls": polls, "header": header}
+
+    def init_usb_dma(self) -> None:
+        """mt76x0_init_usb_dma [SRC] mt76x0/usb.c:46-71."""
+        val = self.t.read32(MT_USB_DMA_CFG)
+        val |= MT_USB_DMA_CFG_RX_BULK_EN | MT_USB_DMA_CFG_TX_BULK_EN
+        val &= ~MT_USB_DMA_CFG_RX_BULK_AGG_EN
+        self.t.write32(MT_USB_DMA_CFG, val)
+
+        val = self.t.read32(MT_MCU_COM_REG0)
+        if val & 1:
+            logger.debug("MCU not ready")
+
+        val = self.t.read32(MT_USB_DMA_CFG)
+        self.t.write32(MT_USB_DMA_CFG, val | MT_USB_DMA_CFG_RX_DROP_OR_PAD)
+        self.t.write32(MT_USB_DMA_CFG, val & ~MT_USB_DMA_CFG_RX_DROP_OR_PAD)
+
+    def reset_csr_bbp(self) -> None:
+        """mt76x0_reset_csr_bbp [SRC] mt76x0/init.c:72-81."""
+        from .constants import (
+            MT_MAC_SYS_CTRL_RESET_BBP,
+            MT_MAC_SYS_CTRL_RESET_CSR,
+        )
+        reset_mask = MT_MAC_SYS_CTRL_RESET_CSR | MT_MAC_SYS_CTRL_RESET_BBP
+        self.t.write32(MT_MAC_SYS_CTRL, reset_mask)
+        time.sleep(0.200)   # kernel: msleep(200)
+        self.t.clear_bits(MT_MAC_SYS_CTRL, reset_mask)
