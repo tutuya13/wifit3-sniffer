@@ -24,7 +24,7 @@ _FROZEN = bool(getattr(sys, "frozen", False))
 if not _FROZEN:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from wifit3_sniffer import (  # noqa: E402
-    devices, connect_iface, scan_on, capture, Setup, HeadlessPrompter, _brand,
+    devices, connect_iface, scan_on, capture, platform_setup, HeadlessPrompter, _brand,
 )
 from rpcap_server import (  # noqa: E402
     DEFAULT_PORT, PUSH_DELAY, RpcapServer, lan_ip,
@@ -397,7 +397,7 @@ async def _ask_duration() -> float:
 async def _uninstall(dev) -> None:
     print("[*] 正在卸载该卡 WinUSB 驱动 (将弹出 UAC 授权), 请确认…")
     try:
-        result = await Setup.for_platform().uninstall(dev, HeadlessPrompter(confirm=True))
+        result = await platform_setup().uninstall(dev, HeadlessPrompter(confirm=True))
         print(f"[*] {result.message}")
     except Exception as e:  # noqa: BLE001
         print(f"[!] 卸载出错: {type(e).__name__}: {e}")
@@ -793,6 +793,53 @@ def _selftest() -> int:
             ok &= p.is_file()
         except Exception as e:  # noqa: BLE001
             print(f"[FAIL] wdi-simple: {type(e).__name__}: {e}")
+            ok = False
+
+    # Windows 首次安装 / [6] 卸载 WinUSB: 走无头路径, 不得依赖已被打包排除的 wifit3.ui
+    if sys.platform == "win32":
+        try:
+            import contextlib
+            import io
+            from types import SimpleNamespace
+
+            from wifit3.setup import windows as _win
+            from wifit3.setup.base import SetupResult
+            from wifit3_sniffer import platform_setup
+
+            dev = SimpleNamespace(vid=0x0cf3, pid=0x9271, bus=1, address=2,
+                                  description="selftest card", chipset="AR9271")
+            saved = (_win._launch_winusb, _win._finish_winusb,
+                     _win.restore_driver, _win.find_device)
+            try:
+                _win._launch_winusb = lambda *a, **k: SimpleNamespace(launched=False)
+                _win._finish_winusb = lambda pending: SetupResult(
+                    ok=False, cancelled=True, message="Elevation cancelled.")
+                _win.restore_driver = lambda *a, **k: SetupResult(ok=True, message="Removed.")
+                _win.find_device = lambda d: d
+                setup = platform_setup()
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    inst_cancel = asyncio.run(setup.install(dev, HeadlessPrompter(confirm=True)))
+                    uninst = asyncio.run(setup.uninstall(dev, HeadlessPrompter(confirm=True)))
+                    _win._finish_winusb = lambda pending: SetupResult(
+                        ok=True, message="WinUSB installed.")
+                    inst_ok = asyncio.run(setup.install(dev, HeadlessPrompter(confirm=True)))
+            finally:
+                (_win._launch_winusb, _win._finish_winusb,
+                 _win.restore_driver, _win.find_device) = saved
+
+            checks = {
+                "取消安装返回 None": inst_cancel is None,
+                "无 wifit3.ui 可安装": inst_ok is dev,
+                "无 wifit3.ui 可卸载": bool(uninst.ok),
+                "未导入 wifit3.ui": "wifit3.ui" not in sys.modules,
+            }
+            bad = [k for k, v in checks.items() if not v]
+            print(f"[{'OK' if not bad else 'FAIL'}] WinUSB 无头安装/卸载: "
+                  + ("4/4 通过" if not bad else ", ".join(bad)))
+            ok &= not bad
+        except Exception as e:  # noqa: BLE001
+            print(f"[FAIL] WinUSB 无头安装/卸载: {type(e).__name__}: {e}")
             ok = False
 
     # 芯片固件 assets (以 mt7921au 为例; 其余芯片同目录结构)

@@ -81,6 +81,89 @@ class HeadlessPrompter:
         pass
 
 
+def platform_setup():
+    """返回平台 Setup; Windows 用不带 wifit3.ui 的无头实现。
+
+    wifit3 0.9.0 的 ``SetupWindows.install/uninstall`` 在方法开头硬编码导入
+    ``wifit3.ui.screens.confirm_install`` / ``confirm_uninstall`` / ``wiffy``,
+    而单文件 exe 为减小体积排除了整个 wifit3.ui (以及 textual/rich)。
+    在需要首次安装 WinUSB 的机器上 (或使用 [6] 卸载时) 会直接
+    ``ModuleNotFoundError: No module named 'wifit3.ui'``。
+
+    这里继承 SetupWindows, 只重写这两个方法: 安装/卸载动作仍复用上游的
+    ``_launch_winusb`` / ``_finish_winusb`` / ``restore_driver``, 仅把
+    UI 确认框换成无头对话框并交给 ``HeadlessPrompter`` 输出。
+    """
+    if sys.platform != "win32":
+        return Setup.for_platform()
+
+    from wifit3.setup import windows as _win
+    from wifit3.setup.base import SetupResult
+    from wifit3.setup.windows import SetupWindows
+
+    class _ConfirmDialog:
+        """ConfirmInstallDialog / ConfirmUninstallDialog 的无头替身 (仅属性)。"""
+
+        def __init__(self, description: str = "", *, chipset: str = "",
+                     title: str = "") -> None:
+            self.description = description
+            self.chipset = chipset
+            self.title = title
+
+    class HeadlessWindowsSetup(SetupWindows):
+        async def install(self, device_id, ui):  # noqa: ANN001
+            if not await ui.ask(_ConfirmDialog(device_id.description,
+                                               chipset=device_id.chipset)):
+                return None
+            ui.status(f"Installing WinUSB driver for {device_id.description}… (up to a minute)")
+            tail = asyncio.create_task(self._tail_log(ui))
+            try:
+                iid = await asyncio.to_thread(_win._composite_iid,
+                                              device_id.vid, device_id.pid)
+                pending = await asyncio.to_thread(
+                    _win._launch_winusb, device_id.vid, device_id.pid, iid=iid,
+                    name=device_id.description)
+                if pending.launched:
+                    ui.begin_assistant()            # UAC dismissed
+                result = await asyncio.to_thread(_win._finish_winusb, pending)
+            finally:
+                tail.cancel()
+                try:
+                    await tail
+                except asyncio.CancelledError:
+                    pass
+            await ui.end_assistant(result.ok)
+
+            if not result.ok:
+                if not result.cancelled:
+                    bits = []
+                    if result.wdi_code is not None:
+                        bits.append(f"libwdi code {result.wdi_code}")
+                    if result.detail:
+                        bits.append(result.detail)
+                    detail = " · ".join(bits)
+                    ui.error("WinUSB install failed",
+                             f"{result.message} ({detail})" if detail else result.message)
+                return None
+            # WinUSB 可能重新枚举设备, 换成新的 USB 地址
+            return await asyncio.to_thread(_win.find_device, device_id) or device_id
+
+        async def uninstall(self, device_id, ui):  # noqa: ANN001
+            name = device_id.chipset
+            if not await ui.ask(_ConfirmDialog(name, title=name)):
+                return SetupResult(ok=False, cancelled=True, message="Uninstall cancelled.")
+            ui.status(f"Removing wifit3 driver for {device_id.description}…")
+            ui.begin_assistant()
+            result = await asyncio.to_thread(
+                _win.restore_driver, device_id.vid, device_id.pid,
+                name=device_id.description, chipset=device_id.chipset)
+            await ui.end_assistant(result.ok)
+            return SetupResult(ok=result.ok, message=result.message,
+                               cancelled=result.cancelled, detail=result.detail)
+
+    return HeadlessWindowsSetup()
+
+
 # ---- 帧日志 -----------------------------------------------------------------------
 
 
@@ -189,7 +272,7 @@ def _print_dev(d, idx: int | None = None):
 
 async def _prepare(dev, yes: bool = False):
     """WinUSB 检查/安装 + 构造驱动接口。返回 (可用 dev, iface); 失败返回 (None, None)。"""
-    setup = Setup.for_platform()
+    setup = platform_setup()
     if setup.requires_setup(dev):
         print("[*] 该卡尚无 WinUSB 驱动, 需要安装 (将弹出 UAC 授权)。")
         print("    安装完成后请**重新插拔**网卡。")
@@ -348,7 +431,7 @@ async def connect_iface(dev, yes: bool = False):
       - ``yes=False``: 询问用户是否安装, 确认后安装, 拒绝则返回 None。
     返回已连接的 WlanInterface; 失败返回 None (未建立连接)。
     """
-    setup = Setup.for_platform()
+    setup = platform_setup()
     if setup.requires_setup(dev):
         if not yes:
             print("[*] 该卡尚无 WinUSB 驱动, 需要安装 (将弹出 UAC 授权)。")
